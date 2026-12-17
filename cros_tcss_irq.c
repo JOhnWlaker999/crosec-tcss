@@ -91,7 +91,7 @@ CrosTcss_EvtEventWorkItem(
         UINT32 drainCount = 0;
         const UINT32 maxDrain = 32;  /* Safety limit */
 
-        while (drainCount < maxDrain && InterlockedCompareExchange(&DevCtx->ShuttingDown, 0, 0) == 0) {
+        while (drainCount < maxDrain && InterlockedCompareExchange(&devCtx->ShuttingDown, 0, 0) == 0) {
             RtlZeroMemory(eventData, sizeof(eventData));
             status = CrosTcss_EcSendCommand(
                 EC_CMD_GET_NEXT_EVENT,
@@ -533,8 +533,7 @@ CrosTcss_UnregisterAcpiNotify(
             acpiInterface.UnregisterForDeviceNotifications != NULL) {
 
             acpiInterface.UnregisterForDeviceNotifications(
-                acpiInterface.Context,
-                CrosTcss_AcpiNotifyCallback);
+                acpiInterface.Context);
 
             KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
                 "CrosTcssMux: ACPI notification unregistered\n"));
