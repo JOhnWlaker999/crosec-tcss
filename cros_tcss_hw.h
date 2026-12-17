@@ -216,7 +216,7 @@ typedef struct _EC_TYPEC_DISCOVERY_RESPONSE {
 
 /* Base addresses */
 #define PMC_PWRMBASE_DEFAULT         0xFE000000ULL
-#define PMC_IPC_OFFSET               0x2000
+#define PMC_IPC_OFFSET               0x0000  /* Verified from CRAASNETO SSDT IPCM @ 0xFE000000 */
 #define PMC_IPC_BASE_DEFAULT         (PMC_PWRMBASE_DEFAULT + PMC_IPC_OFFSET)
 
 /* IPC register offsets relative to IPC base */
@@ -524,7 +524,7 @@ DEFINE_GUID(ACPI_DSD_DEVICE_PROPERTIES_UUID,
 #define ACPI_DSD_USB3_PORT_NUMBER    "usb3-port-number"
 
 /* ACPI node paths for PMC USB-C connector children */
-#define ACPI_PMC_PATH_PRIMARY        "\\_SB.PCI0.PMC.PMCU"
+#define ACPI_PMC_PATH_PRIMARY        "\\_SB.PCI0.PMC_.MUX_"
 #define ACPI_PMC_PATH_FALLBACK       "\\_SB.PC00.PMC.PMCU"
 #define ACPI_CONNECTOR_PREFIX        "CON"  /* CON0, CON1, CON2, CON3 */
 
