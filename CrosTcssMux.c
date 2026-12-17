@@ -70,10 +70,9 @@ CrosTcss_DetectPlatform(VOID)
             return TCSS_GEN_TIGER_LAKE;
         }
 
-        /* Alder Lake: model 0x9A (ADL-P/M) or 0x97 (ADL-S) */
-        if (model == 0x9A || model == 0x97) {
-            KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-                "CrosTcssMux: Detected Alder Lake (model=0x%02X)\n", model));
+        /* Alder Lake / Alder Lake-N: model 0x9A (ADL-P/M), 0x97 (ADL-S), 0xBE (ADL-N / i3-N305) */
+        if (model == 0x9A || model == 0x97 || model == 0xBE) {
+            TCSS_LOG("Detected Alder Lake / ADL-N (model=0x%02X)\n", model);
             return TCSS_GEN_ALDER_LAKE;
         }
 
@@ -112,8 +111,7 @@ DriverEntry(
     WDF_DRIVER_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attributes;
 
-    KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-        "CrosTcssMux: DriverEntry\n"));
+    TCSS_LOG("v2.0-diag DriverEntry\n");
 
     WDF_DRIVER_CONFIG_INIT(&config, CrosTcss_EvtDeviceAdd);
 
@@ -196,6 +194,7 @@ CrosTcss_EvtDeviceAdd(
     RtlZeroMemory(devCtx, sizeof(DEVICE_CONTEXT));
     devCtx->Device = device;
     devCtx->D0Active = FALSE;
+    InterlockedExchange(&devCtx->ShuttingDown, 0);
 
     /* Create spin lock for state protection */
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &devCtx->StateLock);
@@ -221,7 +220,7 @@ CrosTcss_EvtDeviceAdd(
     }
 
     /* Create watchdog timer (250ms periodic for responsive hotplug detection) */
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, CrosTcss_EvtWatchdogTimer, 250);
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, CrosTcss_EvtWatchdogTimer, 500);
     timerConfig.AutomaticSerialization = FALSE;
     timerConfig.TolerableDelay = 50;  /* 50ms tolerance for power efficiency */
 
@@ -355,9 +354,7 @@ CrosTcss_EvtPrepareHardware(
         /* Non-fatal; watchdog timer provides fallback */
     }
 
-    KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-        "CrosTcssMux: Hardware preparation complete (%d ports)\n",
-        devCtx->PortCount));
+    TCSS_LOG("PrepareHardware OK: %d ports, PMC phys=0x%llX virt=%p\n", devCtx->PortCount, devCtx->PmcIpcPhysAddr.QuadPart, devCtx->PmcIpcBase);
 
     return STATUS_SUCCESS;
 }
@@ -383,6 +380,11 @@ CrosTcss_EvtReleaseHardware(
 
     KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
         "CrosTcssMux: EvtReleaseHardware\n"));
+
+    /* Signal polling loops to abort immediately */
+    InterlockedExchange(&devCtx->ShuttingDown, 1);
+    devCtx->D0Active = FALSE;
+    TCSS_LOG("EvtReleaseHardware starting\n");
 
     /* Stop the watchdog timer */
     WdfTimerStop(devCtx->WatchdogTimer, TRUE /* wait */);
@@ -433,7 +435,9 @@ CrosTcss_EvtD0Entry(
     KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
         "CrosTcssMux: EvtD0Entry (previous state = %d)\n", PreviousState));
 
+    InterlockedExchange(&devCtx->ShuttingDown, 0);
     devCtx->D0Active = TRUE;
+    TCSS_LOG("EvtD0Entry prev=%d\n", PreviousState);
 
     /* Invalidate all cached port states.
      * The PMC crossbar loses its configuration across power transitions,
@@ -459,7 +463,7 @@ CrosTcss_EvtD0Entry(
     CrosTcss_ProcessAllPorts(devCtx);
 
     /* Start the watchdog timer (250ms interval) */
-    WdfTimerStart(devCtx->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(250));
+    WdfTimerStart(devCtx->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(500));
 
     KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
         "CrosTcssMux: D0 entry complete — watchdog started\n"));
@@ -492,8 +496,11 @@ CrosTcss_EvtD0Exit(
     KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
         "CrosTcssMux: EvtD0Exit (target state = %d)\n", TargetState));
 
-    /* Mark device as leaving D0 to prevent new work from being queued */
+    /* Mark device as leaving D0 and abort any in-flight polling loops */
+    InterlockedExchange(&devCtx->ShuttingDown, 1);
     devCtx->D0Active = FALSE;
+    TCSS_LOG("EvtD0Exit target=%d\n", TargetState);
+    InterlockedExchange(&devCtx->ShuttingDown, 0);
 
     /* Stop the watchdog timer synchronously */
     WdfTimerStop(devCtx->WatchdogTimer, TRUE /* wait for completion */);

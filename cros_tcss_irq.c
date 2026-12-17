@@ -91,7 +91,7 @@ CrosTcss_EvtEventWorkItem(
         UINT32 drainCount = 0;
         const UINT32 maxDrain = 32;  /* Safety limit */
 
-        while (drainCount < maxDrain) {
+        while (drainCount < maxDrain && InterlockedCompareExchange(&DevCtx->ShuttingDown, 0, 0) == 0) {
             RtlZeroMemory(eventData, sizeof(eventData));
             status = CrosTcss_EcSendCommand(
                 EC_CMD_GET_NEXT_EVENT,
@@ -209,6 +209,57 @@ CrosTcss_EvtWatchdogTimer(
  * This function must be called at PASSIVE_LEVEL.
  * ========================================================================= */
 
+/* Helper: send 2-byte Linux intel_pmc_mux.c message (CONNECT/DISCONNECT/SAFE_MODE) */
+static NTSTATUS
+CrosTcss_SendPmcUsbMsg(
+    _In_ PDEVICE_CONTEXT DevCtx,
+    _In_ PTCSS_PORT_STATE Port,
+    _In_ UINT8 Usage
+    )
+{
+    UINT8 msg[2];
+    UINT8 resp[4] = {0};
+    UINT8 ufp = (Port->DataRole == 0) ? 1 : 0;
+    UINT8 ori = Port->Polarity ? 1 : 0;
+
+    msg[0] = (UINT8)((Usage & 0x0F) | ((Port->USB3PortNumber & 0x0F) << PMC_USB_MSG_USB3_PORT_SHIFT));
+    msg[1] = (UINT8)(((Port->USB2PortNumber & 0x0F) << PMC_USB_MSG_USB2_PORT_SHIFT) |
+                     (ufp << PMC_USB_MSG_UFP_SHIFT) |
+                     (ori << PMC_USB_MSG_ORI_HSL_SHIFT) |
+                     (ori << PMC_USB_MSG_ORI_AUX_SHIFT));
+
+    TCSS_LOG("Port %u SendPmcUsbMsg usage=%u usb2=%u usb3=%u ufp=%u ori=%u -> [%02X %02X]\n",
+        Port->PortIndex, Usage, Port->USB2PortNumber, Port->USB3PortNumber,
+        ufp, ori, msg[0], msg[1]);
+
+    return CrosTcss_PmcSendIpcRaw(DevCtx, msg, sizeof(msg), resp);
+}
+
+/* Helper: send 2-byte DP HPD message */
+static NTSTATUS
+CrosTcss_SendPmcDpHpd(
+    _In_ PDEVICE_CONTEXT DevCtx,
+    _In_ PTCSS_PORT_STATE Port,
+    _In_ UINT8 MuxState
+    )
+{
+    UINT8 msg[2] = {0, 0};
+    UINT8 resp[4] = {0};
+
+    msg[0] = (UINT8)(PMC_USB_DP_HPD | ((Port->USB3PortNumber & 0x0F) << PMC_USB_MSG_USB3_PORT_SHIFT));
+    if (MuxState & USB_PD_MUX_HPD_IRQ) {
+        msg[1] |= PMC_USB_DP_HPD_IRQ;
+    }
+    if (MuxState & USB_PD_MUX_HPD_LVL) {
+        msg[1] |= PMC_USB_DP_HPD_LVL;
+    }
+
+    TCSS_LOG("Port %u SendPmcDpHpd mux=0x%02X -> [%02X %02X]\n",
+        Port->PortIndex, MuxState, msg[0], msg[1]);
+
+    return CrosTcss_PmcSendIpcRaw(DevCtx, msg, sizeof(msg), resp);
+}
+
 _Use_decl_annotations_
 VOID
 CrosTcss_ProcessPortUpdate(
@@ -220,13 +271,17 @@ CrosTcss_ProcessPortUpdate(
     PTCSS_PORT_STATE port;
     EC_USB_PD_MUX_INFO_REQUEST muxReq;
     EC_USB_PD_MUX_INFO_RESPONSE muxResp;
+    EC_TYPEC_STATUS_REQUEST typecReq;
+    EC_TYPEC_STATUS_RESPONSE typecResp;
     UINT8 newMuxState;
     UINT8 oldMuxState;
-    UINT32 modeData = 0;
-    UINT32 portMap = 0;
     LARGE_INTEGER delay;
 
     PAGED_CODE();
+
+    if (InterlockedCompareExchange(&DevCtx->ShuttingDown, 0, 0) != 0) {
+        return;
+    }
 
     if (PortIndex >= DevCtx->PortCount) {
         return;
@@ -236,6 +291,7 @@ CrosTcss_ProcessPortUpdate(
 
     /* Query current mux state from EC */
     muxReq.Port = PortIndex;
+    RtlZeroMemory(&muxResp, sizeof(muxResp));
     status = CrosTcss_EcSendCommand(
         EC_CMD_USB_PD_MUX_INFO,
         0,
@@ -244,188 +300,93 @@ CrosTcss_ProcessPortUpdate(
         NULL);
 
     if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_WARNING_LEVEL,
-            "CrosTcssMux: Failed to query mux info for port %d (0x%08X)\n",
-            PortIndex, status));
+        TCSS_LOG("Port %u EC_CMD_USB_PD_MUX_INFO failed (0x%08X)\n", PortIndex, status);
         return;
     }
 
     newMuxState = muxResp.Flags;
     oldMuxState = port->MuxState;
 
-    KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-        "CrosTcssMux: Port %d mux: old=0x%02X new=0x%02X\n",
-        PortIndex, oldMuxState, newMuxState));
-
-    /* Short-circuit if nothing changed (including HPD bits) */
     if (newMuxState == oldMuxState && port->PmcConfigured) {
         return;
     }
 
-    /* Update cached state */
+    TCSS_LOG("Port %u mux changed: old=0x%02X -> new=0x%02X\n",
+        PortIndex, oldMuxState, newMuxState);
+
     port->MuxState = newMuxState;
 
-    /* ---- CASE 1: Complete disconnect (all flags cleared) ---- */
-    if (newMuxState == USB_PD_MUX_NONE) {
-        /* If port was connected OR has not yet been initialized into the
-         * disconnected state in the PMC crossbar on boot, send DISCONNECT. */
-        if (port->Connected || !port->PmcConfigured) {
-            KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-                "CrosTcssMux: Port %d disconnected/idle — initializing PMC DISCONNECT\n",
-                PortIndex));
-
-            status = CrosTcss_BuildModeData(DevCtx, PortIndex, 0,
-                                            &modeData, &portMap);
-            if (NT_SUCCESS(status)) {
-                CrosTcss_PmcSendIpcCommand(DevCtx, PMC_USB_DISCONNECT,
-                                           modeData, portMap, 0, 0, NULL);
-            }
-
-            port->Connected = FALSE;
-            port->PmcConfigured = TRUE;  /* Confirmed in clean disconnected state */
-            port->CableVdo = 0;
-            port->TbtCableVdo = 0;
-            port->LastModeData = 0;
-            port->LastPortMap = 0;
-        }
-        return;
-    }
-
-    /* ---- CASE 2: Safe mode only ---- */
-    if (newMuxState == USB_PD_MUX_SAFE_MODE) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-            "CrosTcssMux: Port %d entering safe mode\n", PortIndex));
-
-        status = CrosTcss_BuildModeData(DevCtx, PortIndex,
-                                        USB_PD_MUX_SAFE_MODE,
-                                        &modeData, &portMap);
+    /* Update Polarity / DataRole / DpPinMode from EC when connected */
+    if (newMuxState != USB_PD_MUX_NONE) {
+        typecReq.Port = PortIndex;
+        RtlZeroMemory(&typecResp, sizeof(typecResp));
+        status = CrosTcss_EcSendCommand(
+            EC_CMD_TYPEC_STATUS,
+            0,
+            &typecReq, sizeof(typecReq),
+            &typecResp, sizeof(typecResp),
+            NULL);
         if (NT_SUCCESS(status)) {
-            CrosTcss_PmcSendIpcCommand(DevCtx, PMC_USB_SAFE_MODE,
-                                       modeData, portMap, 0, 0, NULL);
+            port->Polarity = typecResp.Polarity;
+            port->DataRole = typecResp.DataRole;
+            port->DpPinMode = typecResp.DpPinMode;
+            TCSS_LOG("Port %u TYPEC_STATUS: pol=%u role=%u dpPin=%u mux=0x%02X\n",
+                PortIndex, typecResp.Polarity, typecResp.DataRole,
+                typecResp.DpPinMode, typecResp.MuxState);
+        } else {
+            /* Fallback polarity from MUX_INFO flag */
+            port->Polarity = (newMuxState & USB_PD_MUX_POLARITY_INVERTED) ? 1 : 0;
+            port->DataRole = 1; /* DFP */
         }
+    } else {
+        port->Polarity = 0;
+        port->DataRole = 1;
+    }
 
-        port->Connected = TRUE;
-        port->PmcConfigured = TRUE;
+    /* CASE 1: Disconnected */
+    if (newMuxState == USB_PD_MUX_NONE) {
+        if (port->Connected || !port->PmcConfigured) {
+            status = CrosTcss_SendPmcUsbMsg(DevCtx, port, PMC_USB_DISCONNECT);
+            port->Connected = FALSE;
+            port->PmcConfigured = NT_SUCCESS(status) ? TRUE : FALSE;
+        }
         return;
     }
 
-    /* ---- CASE 3: HPD-only change (DP mode already established) ---- */
+    /* CASE 2: Safe mode only */
+    if (newMuxState == USB_PD_MUX_SAFE_MODE) {
+        status = CrosTcss_SendPmcUsbMsg(DevCtx, port, PMC_USB_SAFE_MODE);
+        port->Connected = TRUE;
+        port->PmcConfigured = NT_SUCCESS(status) ? TRUE : FALSE;
+        return;
+    }
+
+    /* CASE 3: HPD-only change on established DP port */
     if ((oldMuxState & ~(USB_PD_MUX_HPD_IRQ | USB_PD_MUX_HPD_LVL)) ==
         (newMuxState & ~(USB_PD_MUX_HPD_IRQ | USB_PD_MUX_HPD_LVL)) &&
         port->PmcConfigured &&
         (newMuxState & USB_PD_MUX_DP_ENABLED)) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-            "CrosTcssMux: Port %d HPD-only update\n", PortIndex));
-
-        status = CrosTcss_BuildModeData(DevCtx, PortIndex, newMuxState,
-                                        &modeData, &portMap);
-        if (NT_SUCCESS(status)) {
-            CrosTcss_PmcSendIpcCommand(DevCtx, PMC_USB_DP_HPD,
-                                       modeData, portMap, 0, 0, NULL);
-        }
+        CrosTcss_SendPmcDpHpd(DevCtx, port, newMuxState);
         return;
     }
 
-    /* ---- CASE 4: Full connection with mode (USB/DP/TBT/USB4) ----
-     *
-     * Programming sequence:
-     *   1. CONNECT  — Establish the physical link
-     *   2. SAFE_MODE — Transition crossbar to a known state
-     *   3. ALT_MODE  — Program the final mode (or just CONNECT for USB-only)
-     *
-     * A short delay between steps ensures the PMC has time to
-     * reconfigure the crossbar.
-     */
-
-    KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-        "CrosTcssMux: Port %d programming full sequence (mux=0x%02X)\n",
-        PortIndex, newMuxState));
-
-    /* Step 1: CONNECT */
-    status = CrosTcss_BuildModeData(DevCtx, PortIndex,
-                                    USB_PD_MUX_USB_ENABLED,
-                                    &modeData, &portMap);
+    /* CASE 4: Active USB / DP / TBT / USB4 connection */
+    /* Start with Linux-exact 2-byte CONNECT */
+    status = CrosTcss_SendPmcUsbMsg(DevCtx, port, PMC_USB_CONNECT);
     if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-            "CrosTcssMux: Failed to build CONNECT data for port %d\n",
-            PortIndex));
-        return;
-    }
-
-    status = CrosTcss_PmcSendIpcCommand(DevCtx, PMC_USB_CONNECT,
-                                        modeData, portMap, 0, 0, NULL);
-    if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-            "CrosTcssMux: PMC CONNECT failed for port %d (0x%08X)\n",
-            PortIndex, status));
+        TCSS_LOG("Port %u PMC CONNECT failed (0x%08X)\n", PortIndex, status);
         return;
     }
 
     port->Connected = TRUE;
+    port->PmcConfigured = TRUE;
 
-    /* Brief delay for crossbar stabilization */
-    delay.QuadPart = -10000LL;  /* 1ms in 100ns units */
-    KeDelayExecutionThread(KernelMode, FALSE, &delay);
-
-    /* Step 2: SAFE_MODE */
-    status = CrosTcss_BuildModeData(DevCtx, PortIndex,
-                                    USB_PD_MUX_SAFE_MODE,
-                                    &modeData, &portMap);
-    if (NT_SUCCESS(status)) {
-        CrosTcss_PmcSendIpcCommand(DevCtx, PMC_USB_SAFE_MODE,
-                                   modeData, portMap, 0, 0, NULL);
-    }
-
-    delay.QuadPart = -10000LL;  /* 1ms */
-    KeDelayExecutionThread(KernelMode, FALSE, &delay);
-
-    /* Step 3: Final mode */
-    status = CrosTcss_BuildModeData(DevCtx, PortIndex, newMuxState,
-                                    &modeData, &portMap);
-    if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-            "CrosTcssMux: Failed to build ALT_MODE data for port %d\n",
-            PortIndex));
-        return;
-    }
-
-    /* Determine the correct PMC sub-command for the final mode */
-    {
-        UINT8 subCmd;
-        UINT8 muxCore = newMuxState &
-            (USB_PD_MUX_USB_ENABLED | USB_PD_MUX_DP_ENABLED |
-             USB_PD_MUX_TBT_COMPAT_ENABLED | USB_PD_MUX_USB4_ENABLED);
-
-        if (muxCore & (USB_PD_MUX_DP_ENABLED | USB_PD_MUX_TBT_COMPAT_ENABLED |
-                       USB_PD_MUX_USB4_ENABLED)) {
-            subCmd = PMC_USB_ALT_MODE;
-        } else {
-            subCmd = PMC_USB_CONNECT;
-        }
-
-        status = CrosTcss_PmcSendIpcCommand(DevCtx, subCmd,
-                                            modeData, portMap, 0, 0, NULL);
-        if (NT_SUCCESS(status)) {
-            port->PmcConfigured = TRUE;
-            port->LastModeData = modeData;
-            port->LastPortMap = portMap;
-            KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-                "CrosTcssMux: Port %d configured successfully\n", PortIndex));
-        } else {
-            KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-                "CrosTcssMux: PMC mode command failed for port %d (0x%08X)\n",
-                PortIndex, status));
-        }
-    }
-
-    /* Step 4: If DP mode with HPD, send the HPD signal separately */
+    /* If DP Alt Mode is active, also notify HPD */
     if ((newMuxState & USB_PD_MUX_DP_ENABLED) &&
         (newMuxState & (USB_PD_MUX_HPD_LVL | USB_PD_MUX_HPD_IRQ))) {
-        delay.QuadPart = -10000LL;  /* 1ms */
+        delay.QuadPart = -10000LL; /* 1ms */
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
-
-        CrosTcss_PmcSendIpcCommand(DevCtx, PMC_USB_DP_HPD,
-                                   modeData, portMap, 0, 0, NULL);
+        CrosTcss_SendPmcDpHpd(DevCtx, port, newMuxState);
     }
 }
 
@@ -445,6 +406,7 @@ CrosTcss_ProcessAllPorts(
         "CrosTcssMux: Processing all %d ports\n", DevCtx->PortCount));
 
     for (UINT8 i = 0; i < DevCtx->PortCount; i++) {
+        if (InterlockedCompareExchange(&DevCtx->ShuttingDown, 0, 0) != 0) break;
         CrosTcss_ProcessPortUpdate(DevCtx, i);
     }
 }
@@ -571,7 +533,8 @@ CrosTcss_UnregisterAcpiNotify(
             acpiInterface.UnregisterForDeviceNotifications != NULL) {
 
             acpiInterface.UnregisterForDeviceNotifications(
-                acpiInterface.Context);
+                acpiInterface.Context,
+                CrosTcss_AcpiNotifyCallback);
 
             KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
                 "CrosTcssMux: ACPI notification unregistered\n"));

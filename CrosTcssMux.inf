@@ -14,7 +14,7 @@ Class       = System
 ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
 CatalogFile = CrosTcssMux.cat
-DriverVer   = 10/20/2026,1.0.0.0
+DriverVer   = 12/17/2026,2.0.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -68,7 +68,7 @@ ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
 StartType      = 3                  ; SERVICE_DEMAND_START
 ErrorControl   = 1                  ; SERVICE_ERROR_NORMAL
 ServiceBinary  = %13%\CrosTcssMux.sys
-Dependencies   = crosec             ; Depends on ChromeOS EC driver
+Dependencies   = CrosEcBus          ; Depends on CoolStar ChromeOS EC Bus driver
 LoadOrderGroup = Extended Base
 
 ; =========================================================================

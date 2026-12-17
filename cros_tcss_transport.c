@@ -179,15 +179,13 @@ CrosTcss_EcSendCommand(
 
     /* Validate response */
     if (response.StructVersion != EC_HOST_RESPONSE_VERSION) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-            "CrosTcssMux: Bad response version %d for cmd 0x%04X\n",
+        TCSS_LOG("EC bad resp ver=%d cmd=0x%04X\n",
             response.StructVersion, Command));
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
 
     if (response.ResultCode != EC_RES_SUCCESS) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_WARNING_LEVEL,
-            "CrosTcssMux: EC cmd 0x%04X failed with result %d\n",
+        TCSS_LOG("EC cmd=0x%04X failed result=%d\n",
             Command, response.ResultCode));
         return STATUS_UNSUCCESSFUL;
     }
@@ -242,32 +240,39 @@ CrosTcss_EcSendCommand(
 
 _Use_decl_annotations_
 NTSTATUS
-CrosTcss_PmcSendIpcCommand(
+CrosTcss_PmcSendIpcRaw(
     PDEVICE_CONTEXT DevCtx,
-    UINT8 SubCommand,
-    UINT32 Wbuf0,
-    UINT32 Wbuf1,
-    UINT32 Wbuf2,
-    UINT32 Wbuf3,
-    UINT32* StatusData
+    const UINT8* Msg,
+    UINT8 MsgLen,
+    UINT8* ResponseBuf
     )
 {
     UINT32 cmdVal;
     UINT32 stsVal;
+    UINT32 wbuf[4] = {0, 0, 0, 0};
+    UINT32 rbuf0 = 0;
+    UINT32 stsData = 0;
     UINT32 elapsed = 0;
     LARGE_INTEGER delay;
 
     PAGED_CODE();
 
     if (DevCtx->PmcIpcBase == NULL) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-            "CrosTcssMux: PMC IPC base not mapped\n"));
+        TCSS_LOG("PMC IPC base not mapped\n");
         return STATUS_DEVICE_NOT_READY;
     }
 
-    /* Wait for any previous IPC command to complete */
+    if (MsgLen == 0 || MsgLen > 16) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Wait for any previous IPC command to complete (abort cleanly on shutdown) */
     elapsed = 0;
     while (elapsed < PMC_IPC_TIMEOUT_US) {
+        if (InterlockedCompareExchange(&DevCtx->ShuttingDown, 0, 0) != 0) {
+            TCSS_LOG("PMC IPC aborted (shutting down)\n");
+            return STATUS_CANCELLED;
+        }
         stsVal = READ_REGISTER_ULONG(
             (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_STATUS_OFFSET));
         if (!(stsVal & PMC_IPC_STS_BUSY)) {
@@ -278,46 +283,56 @@ CrosTcss_PmcSendIpcCommand(
         elapsed += PMC_IPC_POLL_INTERVAL_US;
     }
     if (elapsed >= PMC_IPC_TIMEOUT_US) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-            "CrosTcssMux: PMC IPC busy timeout (pre-command)\n"));
+        TCSS_LOG("PMC IPC busy timeout (pre-command) status=0x%08X\n",
+            READ_REGISTER_ULONG((PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_STATUS_OFFSET)));
         return STATUS_IO_TIMEOUT;
     }
 
-    /* Write data buffers */
+    /* Pack Msg bytes into WBUF0..WBUF3 (little-endian) */
+    RtlCopyMemory(wbuf, Msg, MsgLen);
     WRITE_REGISTER_ULONG(
-        (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_WBUF0_OFFSET), Wbuf0);
+        (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_WBUF0_OFFSET), wbuf[0]);
     WRITE_REGISTER_ULONG(
-        (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_WBUF1_OFFSET), Wbuf1);
-    WRITE_REGISTER_ULONG(
-        (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_WBUF2_OFFSET), Wbuf2);
-    WRITE_REGISTER_ULONG(
-        (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_WBUF3_OFFSET), Wbuf3);
+        (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_WBUF1_OFFSET), wbuf[1]);
+    if (MsgLen > 8) {
+        WRITE_REGISTER_ULONG(
+            (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_WBUF2_OFFSET), wbuf[2]);
+        WRITE_REGISTER_ULONG(
+            (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_WBUF3_OFFSET), wbuf[3]);
+    }
 
-    /* Build and write the command register to trigger IPC */
-    cmdVal = PMC_IPC_BUILD_CMD(PMC_IPC_USBC_CMD_ID, SubCommand, 4);
+    /* Linux intel_pmc_mux.c calls intel_scu_ipc_dev_command(ipc, 0xA7, 0, msg, len, ...)
+     * subcmd is ALWAYS 0; size field holds message length in bytes. */
+    cmdVal = PMC_IPC_BUILD_CMD(PMC_IPC_USBC_CMD_ID, 0, MsgLen);
     WRITE_REGISTER_ULONG(
         (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_CMD_OFFSET), cmdVal);
 
-    KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-        "CrosTcssMux: PMC IPC cmd=0x%08X wbuf={0x%08X, 0x%08X, 0x%08X, 0x%08X}\n",
-        cmdVal, Wbuf0, Wbuf1, Wbuf2, Wbuf3));
+    TCSS_LOG("PMC TX cmd=0x%08X len=%u wbuf={0x%08X, 0x%08X}\n",
+        cmdVal, MsgLen, wbuf[0], wbuf[1]);
 
     /* Poll for completion */
     elapsed = 0;
     while (elapsed < PMC_IPC_TIMEOUT_US) {
+        if (InterlockedCompareExchange(&DevCtx->ShuttingDown, 0, 0) != 0) {
+            TCSS_LOG("PMC IPC wait aborted (shutting down)\n");
+            return STATUS_CANCELLED;
+        }
         stsVal = READ_REGISTER_ULONG(
             (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_STATUS_OFFSET));
         if (!(stsVal & PMC_IPC_STS_BUSY)) {
-            /* Check for error */
+            stsData = READ_REGISTER_ULONG(
+                (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_STSDATA_OFFSET));
+            rbuf0 = READ_REGISTER_ULONG(
+                (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_RBUF0_OFFSET));
+
+            TCSS_LOG("PMC RX status=0x%08X stsData=0x%08X rbuf0=0x%08X\n",
+                stsVal, stsData, rbuf0);
+
             if (stsVal & PMC_IPC_STS_ERROR) {
-                KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-                    "CrosTcssMux: PMC IPC error, status=0x%08X\n", stsVal));
                 return STATUS_DEVICE_HARDWARE_ERROR;
             }
-            /* Read status data if requested */
-            if (StatusData != NULL) {
-                *StatusData = READ_REGISTER_ULONG(
-                    (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_STSDATA_OFFSET));
+            if (ResponseBuf != NULL) {
+                RtlCopyMemory(ResponseBuf, &rbuf0, 4);
             }
             return STATUS_SUCCESS;
         }
@@ -326,8 +341,7 @@ CrosTcss_PmcSendIpcCommand(
         elapsed += PMC_IPC_POLL_INTERVAL_US;
     }
 
-    KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-        "CrosTcssMux: PMC IPC timeout (subcmd=0x%02X)\n", SubCommand));
+    TCSS_LOG("PMC IPC timeout (post-command) cmd=0x%08X\n", cmdVal);
     return STATUS_IO_TIMEOUT;
 }
 

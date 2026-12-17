@@ -19,6 +19,10 @@
 #define CROS_TCSS_MAX_PORTS          4   /* Most Chromebooks have 1-3 USB-C ports */
 #define CROS_TCSS_POOL_TAG           'SSCT'
 
+/* Always-on diagnostic logging for DebugView (works in Release builds) */
+#define TCSS_LOG(fmt, ...) \
+    DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_ERROR_LEVEL, "CrosTcssMux: " fmt, ##__VA_ARGS__)
+
 /* =========================================================================
  * ChromeOS EC LPC Transport Constants
  * ========================================================================= */
@@ -256,6 +260,30 @@ typedef struct _EC_TYPEC_DISCOVERY_RESPONSE {
 #define PMC_USB_ALT_MODE             0x03  /* Enter alternate mode (DP/TBT/USB4) */
 #define PMC_USB_DP_HPD               0x04  /* DP hotplug detect signaling */
 
+
+/* Linux intel_pmc_mux.c exact OOB message bit definitions (PMC_USBC_CMD = 0xA7, sub = 0) */
+#define PMC_USB_MSG_USB2_PORT_SHIFT  0   /* msg[1] bits [3:0] */
+#define PMC_USB_MSG_USB3_PORT_SHIFT  4   /* msg[0] bits [7:4] */
+#define PMC_USB_MSG_UFP_SHIFT        4   /* msg[1] bit 4 */
+#define PMC_USB_MSG_ORI_HSL_SHIFT    5   /* msg[1] bit 5 */
+#define PMC_USB_MSG_ORI_AUX_SHIFT    6   /* msg[1] bit 6 */
+
+#define PMC_USB_DP_HPD_IRQ           (1U << 5)  /* msg[1] bit 5 */
+#define PMC_USB_DP_HPD_LVL           (1U << 6)  /* msg[1] bit 6 */
+
+#define PMC_USB_MODE_TYPE_SHIFT      4
+#define PMC_USB_ALTMODE_ORI_SHIFT    1
+
+#pragma pack(push, 1)
+typedef struct _PMC_ALTMODE_REQ {
+    UINT8  Usage;      /* PMC_USB_ALT_MODE (3) | (usb3_port << 4) */
+    UINT8  ModeType;   /* usb2_port | (mode_type << 4) */
+    UINT8  ModeId;     /* DP pin assignment or TBT/USB4 mode */
+    UINT8  Reserved;
+    UINT32 ModeData;
+} PMC_ALTMODE_REQ, *PPMC_ALTMODE_REQ;
+#pragma pack(pop)
+
 /* IPC command timeout */
 #define PMC_IPC_TIMEOUT_US           (1 * 1000 * 1000)  /* 1 second */
 #define PMC_IPC_POLL_INTERVAL_US     50
@@ -428,6 +456,7 @@ typedef struct _DEVICE_CONTEXT {
     /* Event processing */
     volatile LONG        EventWorkItemQueued;  /* Interlocked flag */
     BOOLEAN              D0Active;             /* TRUE while in D0 */
+    volatile LONG        ShuttingDown;         /* Set to 1 on D0Exit/Release */
 
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
@@ -518,14 +547,11 @@ CrosTcss_EcSendCommand(
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS
-CrosTcss_PmcSendIpcCommand(
+CrosTcss_PmcSendIpcRaw(
     _In_ PDEVICE_CONTEXT DevCtx,
-    _In_ UINT8 SubCommand,
-    _In_ UINT32 Wbuf0,
-    _In_ UINT32 Wbuf1,
-    _In_ UINT32 Wbuf2,
-    _In_ UINT32 Wbuf3,
-    _Out_opt_ UINT32* StatusData
+    _In_reads_bytes_(MsgLen) const UINT8* Msg,
+    _In_ UINT8 MsgLen,
+    _Out_writes_bytes_opt_(4) UINT8* ResponseBuf
     );
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
