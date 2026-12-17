@@ -1,0 +1,42 @@
+name: Build CrosTcssMux (x64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build CrosTcssMux (Release x64)
+        run: |
+          msbuild CrosTcssMux.vcxproj /p:Configuration=Release /p:Platform=x64 /p:DriverTargetPlatform=Desktop /p:SignMode=Off /p:TreatWarningAsError=false
+
+      - name: Create self-signed test cert and sign driver
+        shell: pwsh
+        run: |
+          $out = Get-ChildItem -Recurse -Filter "CrosTcssMux.sys" | Select-Object -First 1
+          if (-not $out) { throw "CrosTcssMux.sys not found!" }
+          $pkg = "dist"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item $out.FullName "$pkg\"
+          Copy-Item "CrosTcssMux.inf" "$pkg\"
+
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=CraaskTestTCSS" -CertStoreLocation "Cert:\CurrentUser\My" -NotAfter (Get-Date).AddYears(2)
+          Export-Certificate -Cert $cert -FilePath "$pkg\CraaskTestTCSS.cer" | Out-Null
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" | Where-Object { $_.FullName -like "*\x64\*" } | Sort-Object FullName -Descending | Select-Object -First 1
+          & $signtool.FullName sign /v /fd SHA256 /s My /n "CraaskTestTCSS" "$pkg\CrosTcssMux.sys"
+
+      - name: Upload driver package
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrosTcssMux-x64
+          path: dist/
