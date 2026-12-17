@@ -69,6 +69,7 @@ CrosTcss_EvtEventWorkItem(
     )
 {
     PDEVICE_CONTEXT devCtx;
+
     PAGED_CODE();
 
     devCtx = GetDeviceContext(WdfWorkItemGetParentObject(WorkItem));
@@ -81,93 +82,6 @@ CrosTcss_EvtEventWorkItem(
     /* v3.3.0: Directly query EC_CMD_USB_PD_MUX_INFO per port without sending
      * redundant GET_NEXT_EVENT (0x0067) / HOST_EVENT_GET_B (0x0087) commands
      * that crosec.sys already drains — eliminates LPC EC race collisions. */
-    UNREFERENCED_PARAMETER(anyPortChanged);
-    UNREFERENCED_PARAMETER(devCtx);
-}
-#endif
-
-#if 0 /* Legacy Phase 1 & 2 disabled in v3.3.0 to eliminate EC contention */
-static VOID CrosTcss_UnusedLegacyDrain(PDEVICE_CONTEXT devCtx) {
-    NTSTATUS status;
-    BOOLEAN anyPortChanged = FALSE;
-
-    /* ---- Phase 1: Drain MKBP Event FIFO ---- */
-    {
-        UINT8 eventData[64];
-        UINT16 actualLen = 0;
-        UINT32 drainCount = 0;
-        const UINT32 maxDrain = 32;  /* Safety limit */
-
-        while (drainCount < maxDrain && InterlockedCompareExchange(&devCtx->ShuttingDown, 0, 0) == 0) {
-            RtlZeroMemory(eventData, sizeof(eventData));
-            status = CrosTcss_EcSendCommand(
-                EC_CMD_GET_NEXT_EVENT,
-                0,     /* version */
-                NULL,  /* no request data */
-                0,
-                eventData,
-                sizeof(eventData),
-                &actualLen);
-
-            if (!NT_SUCCESS(status)) {
-                /* EC returned error — FIFO is empty or command failed */
-                break;
-            }
-
-            if (actualLen == 0) {
-                break;
-            }
-
-            /* First byte is event type */
-            UINT8 eventType = eventData[0];
-
-            KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-                "CrosTcssMux: MKBP event type=0x%02X\n", eventType));
-
-            if (eventType == EC_MKBP_EVENT_PD_MCU) {
-                anyPortChanged = TRUE;
-            } else if (eventType == EC_MKBP_EVENT_NONE) {
-                break;
-            }
-
-            drainCount++;
-        }
-
-        if (drainCount >= maxDrain) {
-            KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_WARNING_LEVEL,
-                "CrosTcssMux: MKBP drain hit safety limit (%d events)\n",
-                maxDrain));
-        }
-    }
-
-    /* ---- Phase 2: Check Host Event B for USB-C events ---- */
-    {
-        UINT32 hostEventB = 0;
-        UINT16 actualLen = 0;
-
-        status = CrosTcss_EcSendCommand(
-            EC_CMD_HOST_EVENT_GET_B,
-            0,
-            NULL, 0,
-            &hostEventB, sizeof(hostEventB),
-            &actualLen);
-
-        if (NT_SUCCESS(status) && actualLen >= sizeof(UINT32)) {
-            if (hostEventB & (EC_HOST_EVENT_PD_MCU | EC_HOST_EVENT_USB_MUX)) {
-                KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-                    "CrosTcssMux: Host Event B indicates USB-C change "
-                    "(events=0x%08X)\n", hostEventB));
-                anyPortChanged = TRUE;
-            }
-        }
-    }
-
-    /* ---- Phase 3: Always update and synchronize all ports ----
-     * We don't rely solely on MKBP or Host Event B flags because crosec.sys
-     * (the main ChromeOS EC driver) often drains or clears EC events before
-     * this driver can observe them. CrosTcss_ProcessPortUpdate queries the EC
-     * and returns immediately if nothing changed, ensuring reliable hotplug
-     * with minimal CPU overhead. */
     CrosTcss_ProcessAllPorts(devCtx);
 
     /* Clear the queued flag so we can accept new events */
@@ -438,7 +352,6 @@ CrosTcss_ProcessPortUpdate(
             }
 
             if (!confirmedDisconnect) {
-                /* Keep existing connection & PMC crossbar state intact */
                 return;
             }
         }
