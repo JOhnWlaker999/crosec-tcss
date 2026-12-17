@@ -286,7 +286,7 @@ typedef struct _PMC_ALTMODE_REQ {
 
 /* IPC command timeout */
 #define PMC_IPC_TIMEOUT_US           (1 * 1000 * 1000)  /* 1 second */
-#define PMC_IPC_POLL_INTERVAL_US     50
+#define PMC_IPC_POLL_INTERVAL_US     50000  /* 50ms -> max 20 loops = real 1.0s! */
 
 /* =========================================================================
  * PMC Mux-Agent Mode Data Bitfield Layouts

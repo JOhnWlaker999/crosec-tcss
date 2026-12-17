@@ -266,6 +266,46 @@ CrosTcss_PmcSendIpcRaw(
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* One-time READ-ONLY probe inside 0xFE000000..0xFE004000 to locate live PMC IPC regs */
+    {
+        static BOOLEAN probed = FALSE;
+        if (!probed) {
+            static const ULONG offsets[] = {
+                0x0000, 0x0100, 0x0300, 0x1000, 0x1800,
+                0x1A00, 0x1B00, 0x1C00, 0x1D00, 0x1E00,
+                0x2000, 0x2100, 0x3000, 0x4000
+            };
+            PHYSICAL_ADDRESS base;
+            base.QuadPart = PMC_PWRMBASE_DEFAULT;
+            PVOID map = MmMapIoSpaceEx(base, 0x5000, PAGE_READWRITE | PAGE_NOCACHE);
+            if (map != NULL) {
+                for (ULONG k = 0; k < ARRAYSIZE(offsets); k++) {
+                    ULONG o = offsets[k];
+                    ULONG v0 = READ_REGISTER_ULONG((PULONG)((PUCHAR)map + o + 0x00));
+                    ULONG v4 = READ_REGISTER_ULONG((PULONG)((PUCHAR)map + o + 0x04));
+                    ULONG v8 = READ_REGISTER_ULONG((PULONG)((PUCHAR)map + o + 0x08));
+                    if (v0 != 0xFFFFFFFF || v4 != 0xFFFFFFFF || v8 != 0xFFFFFFFF) {
+                        TCSS_LOG("PROBE 0x%llX: [00]=%08X [04]=%08X [08]=%08X\n",
+                            PMC_PWRMBASE_DEFAULT + o, v0, v4, v8);
+                    }
+                }
+                MmUnmapIoSpace(map, 0x5000);
+            } else {
+                TCSS_LOG("PROBE MmMapIoSpaceEx(0xFE000000, 0x5000) failed\n");
+            }
+            probed = TRUE;
+        }
+    }
+
+    /* Fast-fail if status register is unmapped (0xFFFFFFFF) — never hang or write! */
+    stsVal = READ_REGISTER_ULONG(
+        (PULONG)((PUCHAR)DevCtx->PmcIpcBase + PMC_IPC_STATUS_OFFSET));
+    if (stsVal == 0xFFFFFFFF) {
+        TCSS_LOG("PMC status=0xFFFFFFFF at 0x%llX (unmapped) — aborting safely\n",
+            DevCtx->PmcIpcPhysAddr.QuadPart + PMC_IPC_STATUS_OFFSET);
+        return STATUS_DEVICE_DOES_NOT_EXIST;
+    }
+
     /* Wait for any previous IPC command to complete (abort cleanly on shutdown) */
     elapsed = 0;
     while (elapsed < PMC_IPC_TIMEOUT_US) {
