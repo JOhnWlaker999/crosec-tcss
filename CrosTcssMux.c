@@ -111,7 +111,7 @@ DriverEntry(
     WDF_DRIVER_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attributes;
 
-    TCSS_LOG("v3.1-hpd DriverEntry\n");
+    TCSS_LOG("v3.2-final DriverEntry\n");
 
     WDF_DRIVER_CONFIG_INIT(&config, CrosTcss_EvtDeviceAdd);
 
