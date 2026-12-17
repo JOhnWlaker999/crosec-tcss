@@ -158,7 +158,7 @@ CrosTcss_EcSendCommand(
     }
 
     /* Trigger the command by writing 0x00 to the host command port */
-    WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)EC_LPC_ADDR_HOST_CMD, 0x00);
+    WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)EC_LPC_ADDR_HOST_CMD, 0xDA);
 
     /* Wait for EC to process the command */
     status = CrosTcss_WaitEcReady();
