@@ -92,14 +92,14 @@ typedef struct _EC_USB_PD_MUX_INFO_RESPONSE {
  * ========================================================================= */
 
 #define USB_PD_MUX_NONE              0x00
-#define USB_PD_MUX_USB_ENABLED       0x01   /* USB 3.x data path active */
-#define USB_PD_MUX_DP_ENABLED        0x02   /* DisplayPort Alt Mode active */
-#define USB_PD_MUX_POLARITY_INVERTED 0x04   /* CC line is inverted (CC2) */
-#define USB_PD_MUX_SAFE_MODE         0x08   /* Safe/Disconnect mode */
-#define USB_PD_MUX_TBT_COMPAT_ENABLED 0x10  /* Thunderbolt 3 compatibility */
-#define USB_PD_MUX_USB4_ENABLED      0x20   /* USB4/Thunderbolt 4 tunnel */
-#define USB_PD_MUX_HPD_IRQ           0x40   /* DP HPD interrupt pending */
-#define USB_PD_MUX_HPD_LVL           0x80   /* DP HPD level (high = connected) */
+#define USB_PD_MUX_USB_ENABLED       0x01   /* BIT(0): USB 3.x data path active */
+#define USB_PD_MUX_DP_ENABLED        0x02   /* BIT(1): DisplayPort Alt Mode active */
+#define USB_PD_MUX_POLARITY_INVERTED 0x04   /* BIT(2): CC line is inverted (CC2) */
+#define USB_PD_MUX_HPD_IRQ           0x08   /* BIT(3): DP HPD interrupt asserted */
+#define USB_PD_MUX_HPD_LVL           0x10   /* BIT(4): DP HPD level asserted */
+#define USB_PD_MUX_SAFE_MODE         0x20   /* BIT(5): DP is in safe mode */
+#define USB_PD_MUX_TBT_COMPAT_ENABLED 0x40  /* BIT(6): Thunderbolt 3 compatibility */
+#define USB_PD_MUX_USB4_ENABLED      0x80   /* BIT(7): USB4/Thunderbolt 4 tunnel */
 
 /* =========================================================================
  * EC_CMD_TYPEC_STATUS — Extended port status

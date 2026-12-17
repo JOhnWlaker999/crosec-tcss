@@ -361,14 +361,19 @@ CrosTcss_ProcessPortUpdate(
 
     /* Update Polarity / DataRole / DpPinMode from EC when connected */
     if (newMuxState != USB_PD_MUX_NONE) {
-        typecReq.Port = PortIndex;
-        RtlZeroMemory(&typecResp, sizeof(typecResp));
-        status = CrosTcss_EcSendCommand(
-            EC_CMD_TYPEC_STATUS,
-            0,
-            &typecReq, sizeof(typecReq),
-            &typecResp, sizeof(typecResp),
-            NULL);
+        static BOOLEAN s_TypecStatusUnsupported = FALSE;
+        if (!s_TypecStatusUnsupported) {
+            typecReq.Port = PortIndex;
+            RtlZeroMemory(&typecResp, sizeof(typecResp));
+            status = CrosTcss_EcSendCommand(
+                EC_CMD_TYPEC_STATUS,
+                0,
+                &typecReq, sizeof(typecReq),
+                &typecResp, sizeof(typecResp),
+                NULL);
+        } else {
+            status = STATUS_NOT_SUPPORTED;
+        }
         if (NT_SUCCESS(status)) {
             port->Polarity = typecResp.Polarity;
             port->DataRole = typecResp.DataRole;
@@ -377,6 +382,10 @@ CrosTcss_ProcessPortUpdate(
                 PortIndex, typecResp.Polarity, typecResp.DataRole,
                 typecResp.DpPinMode, typecResp.MuxState);
         } else {
+            if (!s_TypecStatusUnsupported) {
+                s_TypecStatusUnsupported = TRUE;
+                TCSS_LOG("EC_CMD_TYPEC_STATUS unsupported on this EC; using MUX_INFO fallback\n");
+            }
             /* Fallback polarity from MUX_INFO flag */
             port->Polarity = (newMuxState & USB_PD_MUX_POLARITY_INVERTED) ? 1 : 0;
             port->DataRole = 1; /* DFP */
