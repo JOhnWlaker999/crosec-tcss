@@ -19,7 +19,7 @@
 
 #ifdef ALLOC_PRAGMA
 #pragma alloc_text(PAGE, CrosTcss_EcSendCommand)
-#pragma alloc_text(PAGE, CrosTcss_PmcSendIpcCommand)
+#pragma alloc_text(PAGE, CrosTcss_PmcSendIpcRaw)
 #pragma alloc_text(PAGE, CrosTcss_ParseAcpiPortMappings)
 #pragma alloc_text(PAGE, CrosTcss_BuildModeData)
 #endif
@@ -180,13 +180,13 @@ CrosTcss_EcSendCommand(
     /* Validate response */
     if (response.StructVersion != EC_HOST_RESPONSE_VERSION) {
         TCSS_LOG("EC bad resp ver=%d cmd=0x%04X\n",
-            response.StructVersion, Command));
+            response.StructVersion, Command);
         return STATUS_DEVICE_PROTOCOL_ERROR;
     }
 
     if (response.ResultCode != EC_RES_SUCCESS) {
         TCSS_LOG("EC cmd=0x%04X failed result=%d\n",
-            Command, response.ResultCode));
+            Command, response.ResultCode);
         return STATUS_UNSUCCESSFUL;
     }
 
@@ -231,7 +231,7 @@ CrosTcss_EcSendCommand(
 }
 
 /* =========================================================================
- * CrosTcss_PmcSendIpcCommand — Send an IPC command to the Intel PMC
+ * CrosTcss_PmcSendIpcRaw — Send a raw Linux-format IPC command to the Intel PMC
  *
  * Uses memory-mapped registers at PWRMBASE + 0x2000.
  * Write buffers WBUF0..WBUF3, then write the command register to trigger.

@@ -500,7 +500,6 @@ CrosTcss_EvtD0Exit(
     InterlockedExchange(&devCtx->ShuttingDown, 1);
     devCtx->D0Active = FALSE;
     TCSS_LOG("EvtD0Exit target=%d\n", TargetState);
-    InterlockedExchange(&devCtx->ShuttingDown, 0);
 
     /* Stop the watchdog timer synchronously */
     WdfTimerStop(devCtx->WatchdogTimer, TRUE /* wait for completion */);
