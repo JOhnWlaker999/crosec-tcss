@@ -1,55 +1,27 @@
-# crosec-tcss — Acer Chromebook 314 (`CRAASNETO` / `Google_Craask`) Windows 11 Fix
+# CrosTcssMux v3.3.0 (Final) — Acer Chromebook 314 (`CRAASNETO` / `Nissa`)
 
-Fixed, test-signed, open-source Windows 11 **USB-C / TCSS MUX controller driver** (`ACPI\GOOG0014`) forked from [`isaiahscape/crosec-tcss`](https://github.com/isaiahscape/crosec-tcss).
+Open-source Windows 11 KMDF driver bridging the **ChromeOS Embedded Controller (`EC`)** to the **Intel PMC North Mux-Agent (`INTC1026`, `0xFE000000`)** for full **USB-C 3.0 data, charging docks, and HDMI Alt Mode** on **Acer Chromebook 314 (`CRAASNETO` / `i3-N305`)**.
 
-> **Download ready-to-install build:** Grab `CrosTcssMux-x64.zip` from the [**Releases**](https://github.com/JOhnWlaker999/crosec-tcss/releases) page.
+## Verified Features
+- Both USB-C ports support **USB 3.0**, **charging docks**, and **DisplayPort/HDMI Alt Mode** simultaneously.
+- Matches real `CRAASNETO` `DSDT`/`SSDT` tables (`0xFE000000`, `\_SB.PCI0.PMC_.MUX_`) and Linux `intel_pmc_mux.c` / ChromeOS `ec_commands.h`.
+- Built and signed automatically via **GitHub Actions** (`windows-2022`).
 
-## Tested Hardware & OS
-| Component | Details |
-| :--- | :--- |
-| Laptop | Acer Chromebook 314 (`CRAASNETO` / `Google_Craask` / `Nissa`) |
-| CPU | Intel Core i3-N305 (Alder Lake-N, CPUID `0xBE`) |
-| Firmware | MrChromebox-2609.3 UEFI Full ROM |
-| OS | Windows 11 Pro 26H2 (Build 26300) |
+## What Changed in v3.3.0 (Final Stability Release)
+1. **EC LPC Collision Auto-Retry (`cros_tcss_transport.c`)**: Retries up to 3 times with backoff (`10 ms`, `30 ms`) when colliding with `crosec.sys` or `ACPI.sys` (`result == Command` echo such as `282 = 0x011A`, `BUSY`, `IN_PROGRESS`, torn header, or checksum mismatch).
+2. **Reduced EC Contention (`cros_tcss_hw.h`, `cros_tcss_irq.c`, `CrosTcssMux.c`)**: Removed redundant `GET_NEXT_EVENT (0x0067)` and `HOST_EVENT_GET_B (0x0087)` polling, increased watchdog period from `500 ms` to `1000 ms`, raised EC poll interval to `2 ms`, and tightened EC timeout to `1.5 s` to reduce `ACPI Event ID 13`.
+3. **Disconnect Debounce (`cros_tcss_irq.c`)**: Requires 2 consecutive retry confirmations (`250 ms` apart = `500 ms`) of `USB_PD_MUX_NONE (0x00)` before sending `PMC_USB_DISCONNECT`, preventing transient EC glitches from dropping active docks/HDMI.
+4. **Automatic PMC Retry (`cros_tcss_irq.c`)**: Keeps `PmcConfigured = FALSE` and restores `oldMuxState` on failed `DP_ALT_MODE`, `CONNECT`, or `DP_HPD` calls so the next tick retries cleanly.
+5. **Clean Resume Settle (`CrosTcssMux.c`)**: Gives the EC `150 ms` (up from `50 ms`) to stabilize after boot / Modern Standby / Hibernate resume before reprogramming the PMC crossbar.
 
-## Live-Verified Status
-| Feature | Status |
-| :--- | :--- |
-| USB-C External SSD (both ports) | Working |
-| USB-C Dock data transfer | Working |
-| USB-C Charging / PD pass-through | Working |
-| HDMI / DisplayPort Alt Mode monitor output | Working (`rbuf0=0x00000314`) |
+## Installation
+1. Build via GitHub Actions and download `CrosTcssMux-x64`.
+2. Ensure `Test Mode` is enabled (`bcdedit /set testsigning on`) and Secure Boot is off.
+3. Install cleanly into Windows DriverStore:
+   ```cmd
+   pnputil /add-driver CrosTcssMux.inf /install
+   ```
+4. Restart the laptop.
 
-## What Was Fixed (6 Root-Cause Bugs)
-1. **EC Host Command Protocol (`EC_LPC_ADDR_HOST_CMD`):** Changed `0x00` → `0xDA` (`EC_COMMAND_PROTOCOL_3`).
-2. **Real `CRAASNETO` PMC IPC Base & ACPI Path (from live DSDT/SSDT):**
-   - `PMC_IPC_OFFSET`: `0x2000` → `0x0000` (real base `0xFE000000`, `INTC1026`).
-   - `ACPI_PMC_PATH_PRIMARY`: `\_SB.PCI0.PMC.PMCU` → `\_SB.PCI0.PMC_.MUX_`.
-   - `PMC_IPC_POLL_INTERVAL_US`: `50` → `50000` (fixes ~5-minute `KeDelayExecutionThread` hang) + `0xFFFFFFFF` fast-fail.
-3. **Linux `intel_pmc_mux.c` OOB Format:**
-   - `PMC_USBC_CMD = 0xA7`, `sub = 0`, 2-byte `CONNECT` / `DISCONNECT` / `SAFE_MODE` / `DP_HPD`.
-   - Added 8-byte `PMC_ALTMODE_REQ` (`CrosTcss_SendPmcDpAltMode`) for DisplayPort Alt Mode (`PMC_USB_MODE_TYPE_DP = 1`).
-4. **ChromeOS EC `USB_PD_MUX_*` Bitmasks (`cros_tcss_hw.h`):** Fixed to match [`ec_commands.h`](https://chromium.googlesource.com/chromiumos/platform/ec/+/master/include/ec_commands.h):
-   - `USB_PD_MUX_HPD_IRQ = BIT(3) (0x08)`
-   - `USB_PD_MUX_HPD_LVL = BIT(4) (0x10)`
-   - `USB_PD_MUX_SAFE_MODE = BIT(5) (0x20)`
-   - `USB_PD_MUX_TBT_COMPAT_ENABLED = BIT(6) (0x40)`
-   - `USB_PD_MUX_USB4_ENABLED = BIT(7) (0x80)`
-5. **Intel PMC `DP_HPD` Level Bit (`cros_tcss_hw.h`):** Fixed `PMC_USB_DP_HPD_LVL` from `BIT(6) (0x40)` → **`BIT(4) (0x10)`** to match `intel_pmc_mux.c` (sends `[14 10]` / `[14 30]` instead of `[14 40]` / `[14 60]`).
-6. **EC Compatibility & Stability:**
-   - Cached & silenced unsupported `EC_CMD_TYPEC_STATUS (0x0134)` on `CRAASNETO` with clean `MUX_INFO` fallback.
-   - Fixed uninitialized `typecResp` warning (`C2220` under `/WX`).
-   - Added `Dependencies = CrosEcBus` in `CrosTcssMux.inf`, CPUID `0xBE`, and `ShuttingDown` abort flag.
-
-## Requirements & Safety Notes
-- **Self-signed kernel driver:** Windows **Test Mode** must be enabled (`bcdedit /set testsigning on`).
-- Always create a **System Restore Point** before installing kernel drivers and keep a fallback driver (e.g., CoolStar `crosectypec.inf`).
-- PMC base `0xFE000000` was verified on `CRAASNETO`; check your board's DSDT/SSDT before installing on other Chromebooks.
-
-## Installation (PowerShell as Administrator)
-1. Download `CrosTcssMux-x64.zip` from [**Releases**](https://github.com/JOhnWlaker999/crosec-tcss/releases) and extract it to `C:\TCSS_Final`.
-2. Run:
-   ```powershell
-   \$inf = Get-ChildItem "C:\TCSS_Final" -Recurse -Filter "CrosTcssMux.inf" | Select-Object -First 1
-   pnputil /add-driver "$($inf.FullName)" /install
-   pnputil /restart-device "ACPI\GOOG0014\3&D928953&0"
+## Credits
+Forked from `isaiahscape/crosec-tcss` and fixed/hardened for `CRAASNETO` (`i3-N305`, `MrChromebox-2609.3`, Windows 11 Pro 26H2).

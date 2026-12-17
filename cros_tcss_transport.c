@@ -104,15 +104,7 @@ CrosTcss_EcSendCommand(
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    /* Wait for EC to be ready before sending */
-    status = CrosTcss_WaitEcReady();
-    if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-            "CrosTcssMux: EC not ready (timeout waiting for idle)\n"));
-        return status;
-    }
-
-    /* Build the v3 request header */
+    /* Build the v3 request header once (reused across retries) */
     RtlZeroMemory(&request, sizeof(request));
     request.StructVersion = EC_HOST_REQUEST_VERSION;
     request.Command = Command;
@@ -120,8 +112,6 @@ CrosTcss_EcSendCommand(
     request.DataLen = RequestSize;
     request.Checksum = 0;
 
-    /* Compute checksum: header checksum byte is initially 0,
-     * set it so that (sum of header bytes + sum of data bytes) == 0 mod 256. */
     checksum = 0;
     {
         const UINT8* hdrBytes = (const UINT8*)&request;
@@ -137,99 +127,144 @@ CrosTcss_EcSendCommand(
     }
     request.Checksum = (UINT8)(0 - checksum);
 
-    /* Write request header to LPC memory window at 0x800 */
-    {
-        const UINT8* hdrBytes = (const UINT8*)&request;
-        for (UINT32 i = 0; i < sizeof(EC_HOST_REQUEST); i++) {
-            WRITE_PORT_UCHAR(
-                (PUCHAR)(ULONG_PTR)(EC_LPC_ADDR_HOST_PARAM + i),
-                hdrBytes[i]);
+    /* v3.3.0: Retry up to EC_CMD_MAX_RETRIES times with backoff when an LPC
+     * collision occurs with crosec.sys or ACPI.sys (e.g. ResultCode == Command
+     * echo like 282=0x011A, BUSY, IN_PROGRESS, torn StructVersion, or CRC). */
+    for (UINT32 attempt = 0; attempt < EC_CMD_MAX_RETRIES; attempt++) {
+        BOOLEAN retryable = FALSE;
+        LARGE_INTEGER backoff;
+
+        if (attempt > 0) {
+            LONGLONG delayMs = (attempt == 1) ? 10 : 30;
+            backoff.QuadPart = -(delayMs * 10000LL);
+            KeDelayExecutionThread(KernelMode, FALSE, &backoff);
         }
-    }
 
-    /* Write request data immediately after header */
-    if (RequestData != NULL && RequestSize > 0) {
-        const UINT8* dataBytes = (const UINT8*)RequestData;
-        for (UINT32 i = 0; i < RequestSize; i++) {
-            WRITE_PORT_UCHAR(
-                (PUCHAR)(ULONG_PTR)(EC_LPC_ADDR_HOST_PARAM + sizeof(EC_HOST_REQUEST) + i),
-                dataBytes[i]);
-        }
-    }
-
-    /* Trigger the command by writing 0x00 to the host command port */
-    WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)EC_LPC_ADDR_HOST_CMD, 0xDA);
-
-    /* Wait for EC to process the command */
-    status = CrosTcss_WaitEcReady();
-    if (!NT_SUCCESS(status)) {
-        KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-            "CrosTcssMux: EC command 0x%04X timed out\n", Command));
-        return status;
-    }
-
-    /* Read response header from LPC memory window */
-    {
-        UINT8* respBytes = (UINT8*)&response;
-        for (UINT32 i = 0; i < sizeof(EC_HOST_RESPONSE); i++) {
-            respBytes[i] = READ_PORT_UCHAR(
-                (PUCHAR)(ULONG_PTR)(EC_LPC_ADDR_HOST_PARAM + i));
-        }
-    }
-
-    /* Validate response */
-    if (response.StructVersion != EC_HOST_RESPONSE_VERSION) {
-        TCSS_LOG("EC bad resp ver=%d cmd=0x%04X\n",
-            response.StructVersion, Command);
-        return STATUS_DEVICE_PROTOCOL_ERROR;
-    }
-
-    if (response.ResultCode != EC_RES_SUCCESS) {
-        if (Command != EC_CMD_GET_NEXT_EVENT) {
-            TCSS_LOG("EC cmd=0x%04X failed result=%d\n",
-                Command, response.ResultCode);
-        }
-        return STATUS_UNSUCCESSFUL;
-    }
-
-    /* Validate response checksum */
-    {
-        UINT8 respChecksum = 0;
-        const UINT8* respBytes = (const UINT8*)&response;
-        for (UINT32 i = 0; i < sizeof(EC_HOST_RESPONSE); i++) {
-            respChecksum += respBytes[i];
-        }
-        /* Read and checksum the response data */
-        if (response.DataLen > 0) {
-            if (response.DataLen > (EC_LPC_HOST_PARAM_SIZE - sizeof(EC_HOST_RESPONSE))) {
-                KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-                    "CrosTcssMux: Response DataLen (%u) exceeds LPC param window\n",
-                    response.DataLen));
-                return STATUS_DEVICE_PROTOCOL_ERROR;
+        /* Wait for EC to be ready before sending */
+        status = CrosTcss_WaitEcReady();
+        if (!NT_SUCCESS(status)) {
+            if (attempt + 1 < EC_CMD_MAX_RETRIES) {
+                continue;
             }
-            UINT16 copyLen = (response.DataLen < ResponseSize) ? response.DataLen : ResponseSize;
-            UINT8* outBytes = (UINT8*)ResponseData;
-            for (UINT32 i = 0; i < response.DataLen; i++) {
-                UINT8 b = READ_PORT_UCHAR(
-                    (PUCHAR)(ULONG_PTR)(EC_LPC_ADDR_HOST_PARAM + sizeof(EC_HOST_RESPONSE) + i));
-                respChecksum += b;
-                if (outBytes != NULL && i < copyLen) {
-                    outBytes[i] = b;
+            TCSS_LOG("EC not ready (timeout) cmd=0x%04X\n", Command);
+            return status;
+        }
+
+        /* Write request header to LPC memory window at 0x800 */
+        {
+            const UINT8* hdrBytes = (const UINT8*)&request;
+            for (UINT32 i = 0; i < sizeof(EC_HOST_REQUEST); i++) {
+                WRITE_PORT_UCHAR(
+                    (PUCHAR)(ULONG_PTR)(EC_LPC_ADDR_HOST_PARAM + i),
+                    hdrBytes[i]);
+            }
+        }
+
+        /* Write request data immediately after header */
+        if (RequestData != NULL && RequestSize > 0) {
+            const UINT8* dataBytes = (const UINT8*)RequestData;
+            for (UINT32 i = 0; i < RequestSize; i++) {
+                WRITE_PORT_UCHAR(
+                    (PUCHAR)(ULONG_PTR)(EC_LPC_ADDR_HOST_PARAM + sizeof(EC_HOST_REQUEST) + i),
+                    dataBytes[i]);
+            }
+        }
+
+        /* Trigger EC host command protocol v3 (0xDA) */
+        WRITE_PORT_UCHAR((PUCHAR)(ULONG_PTR)EC_LPC_ADDR_HOST_CMD, 0xDA);
+
+        /* Wait for EC to process the command */
+        status = CrosTcss_WaitEcReady();
+        if (!NT_SUCCESS(status)) {
+            if (attempt + 1 < EC_CMD_MAX_RETRIES) {
+                continue;
+            }
+            TCSS_LOG("EC cmd=0x%04X timed out\n", Command);
+            return status;
+        }
+
+        /* Read response header from LPC memory window */
+        RtlZeroMemory(&response, sizeof(response));
+        {
+            UINT8* respBytes = (UINT8*)&response;
+            for (UINT32 i = 0; i < sizeof(EC_HOST_RESPONSE); i++) {
+                respBytes[i] = READ_PORT_UCHAR(
+                    (PUCHAR)(ULONG_PTR)(EC_LPC_ADDR_HOST_PARAM + i));
+            }
+        }
+
+        /* Validate response version (torn read can happen on LPC race) */
+        if (response.StructVersion != EC_HOST_RESPONSE_VERSION) {
+            retryable = TRUE;
+            status = STATUS_DEVICE_PROTOCOL_ERROR;
+            if (attempt + 1 >= EC_CMD_MAX_RETRIES) {
+                TCSS_LOG("EC bad resp ver=%d cmd=0x%04X\n",
+                    response.StructVersion, Command);
+                return status;
+            }
+            continue;
+        }
+
+        if (response.ResultCode != EC_RES_SUCCESS) {
+            /* Command echo (e.g. result=282 for 0x011A) or transient EC busy */
+            if (response.ResultCode == Command ||
+                response.ResultCode == EC_RES_BUSY ||
+                response.ResultCode == EC_RES_IN_PROGRESS ||
+                response.ResultCode == EC_RES_TIMEOUT ||
+                response.ResultCode == EC_RES_INVALID_CHECKSUM) {
+                retryable = TRUE;
+            }
+            if (retryable && (attempt + 1 < EC_CMD_MAX_RETRIES)) {
+                continue;
+            }
+            if (Command != EC_CMD_GET_NEXT_EVENT) {
+                TCSS_LOG("EC cmd=0x%04X failed result=%d (attempt %u)\n",
+                    Command, response.ResultCode, attempt + 1);
+            }
+            return STATUS_UNSUCCESSFUL;
+        }
+
+        /* Validate response checksum */
+        {
+            UINT8 respChecksum = 0;
+            const UINT8* respBytes = (const UINT8*)&response;
+            for (UINT32 i = 0; i < sizeof(EC_HOST_RESPONSE); i++) {
+                respChecksum += respBytes[i];
+            }
+            if (response.DataLen > 0) {
+                if (response.DataLen > (EC_LPC_HOST_PARAM_SIZE - sizeof(EC_HOST_RESPONSE))) {
+                    TCSS_LOG("EC resp DataLen=%u exceeds window cmd=0x%04X\n",
+                        response.DataLen, Command);
+                    return STATUS_DEVICE_PROTOCOL_ERROR;
+                }
+                UINT16 copyLen = (response.DataLen < ResponseSize) ? response.DataLen : ResponseSize;
+                UINT8* outBytes = (UINT8*)ResponseData;
+                for (UINT32 i = 0; i < response.DataLen; i++) {
+                    UINT8 b = READ_PORT_UCHAR(
+                        (PUCHAR)(ULONG_PTR)(EC_LPC_ADDR_HOST_PARAM + sizeof(EC_HOST_RESPONSE) + i));
+                    respChecksum += b;
+                    if (outBytes != NULL && i < copyLen) {
+                        outBytes[i] = b;
+                    }
                 }
             }
+            if (respChecksum != 0) {
+                if (attempt + 1 < EC_CMD_MAX_RETRIES) {
+                    continue;
+                }
+                TCSS_LOG("EC checksum mismatch cmd=0x%04X\n", Command);
+                return STATUS_CRC_ERROR;
+            }
         }
-        if (respChecksum != 0) {
-            KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_ERROR_LEVEL,
-                "CrosTcssMux: Response checksum mismatch for cmd 0x%04X\n", Command));
-            return STATUS_CRC_ERROR;
+
+        if (ActualResponseSize != NULL) {
+            *ActualResponseSize = response.DataLen;
         }
+
+        return STATUS_SUCCESS;
     }
 
-    if (ActualResponseSize != NULL) {
-        *ActualResponseSize = response.DataLen;
-    }
-
-    return STATUS_SUCCESS;
+    return STATUS_UNSUCCESSFUL;
 }
 
 /* =========================================================================

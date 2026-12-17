@@ -69,20 +69,27 @@ CrosTcss_EvtEventWorkItem(
     )
 {
     PDEVICE_CONTEXT devCtx;
-    NTSTATUS status;
-    BOOLEAN anyPortChanged = FALSE;
-
     PAGED_CODE();
 
     devCtx = GetDeviceContext(WdfWorkItemGetParentObject(WorkItem));
 
-    if (!devCtx->D0Active) {
+    if (!devCtx->D0Active || InterlockedCompareExchange(&devCtx->ShuttingDown, 0, 0) != 0) {
         InterlockedExchange(&devCtx->EventWorkItemQueued, 0);
         return;
     }
 
-    KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
-        "CrosTcssMux: Event work item running — draining EC events\n"));
+    /* v3.3.0: Directly query EC_CMD_USB_PD_MUX_INFO per port without sending
+     * redundant GET_NEXT_EVENT (0x0067) / HOST_EVENT_GET_B (0x0087) commands
+     * that crosec.sys already drains — eliminates LPC EC race collisions. */
+    UNREFERENCED_PARAMETER(anyPortChanged);
+    UNREFERENCED_PARAMETER(devCtx);
+}
+#endif
+
+#if 0 /* Legacy Phase 1 & 2 disabled in v3.3.0 to eliminate EC contention */
+static VOID CrosTcss_UnusedLegacyDrain(PDEVICE_CONTEXT devCtx) {
+    NTSTATUS status;
+    BOOLEAN anyPortChanged = FALSE;
 
     /* ---- Phase 1: Drain MKBP Event FIFO ---- */
     {
@@ -357,7 +364,10 @@ CrosTcss_ProcessPortUpdate(
     TCSS_LOG("Port %u mux changed: old=0x%02X -> new=0x%02X\n",
         PortIndex, oldMuxState, newMuxState);
 
-    port->MuxState = newMuxState;
+    /* v3.3.0: Defer committing port->MuxState on disconnect until debounced */
+    if (newMuxState != USB_PD_MUX_NONE) {
+        port->MuxState = newMuxState;
+    }
 
     /* Update Polarity / DataRole / DpPinMode from EC when connected */
     if (newMuxState != USB_PD_MUX_NONE) {
@@ -394,8 +404,46 @@ CrosTcss_ProcessPortUpdate(
         port->DataRole = 1;
     }
 
-    /* CASE 1: Disconnected */
+    /* CASE 1: Disconnected (v3.3.0: 2x 250ms debounce protects active docks/HDMI) */
     if (newMuxState == USB_PD_MUX_NONE) {
+        if (port->Connected) {
+            UINT8 retry;
+            BOOLEAN confirmedDisconnect = TRUE;
+
+            for (retry = 0; retry < 2; retry++) {
+                EC_USB_PD_MUX_INFO_RESPONSE verifyResp;
+                NTSTATUS verifyStatus;
+
+                if (InterlockedCompareExchange(&DevCtx->ShuttingDown, 0, 0) != 0) {
+                    return;
+                }
+
+                delay.QuadPart = -2500000LL; /* 250ms */
+                KeDelayExecutionThread(KernelMode, FALSE, &delay);
+
+                RtlZeroMemory(&verifyResp, sizeof(verifyResp));
+                verifyStatus = CrosTcss_EcSendCommand(
+                    EC_CMD_USB_PD_MUX_INFO,
+                    0,
+                    &muxReq, sizeof(muxReq),
+                    &verifyResp, sizeof(verifyResp),
+                    NULL);
+
+                if (!NT_SUCCESS(verifyStatus) || verifyResp.Flags != USB_PD_MUX_NONE) {
+                    TCSS_LOG("Port %u transient 0x00 ignored (retry=%u status=0x%08X flags=0x%02X)\n",
+                        PortIndex, retry + 1, verifyStatus, verifyResp.Flags);
+                    confirmedDisconnect = FALSE;
+                    break;
+                }
+            }
+
+            if (!confirmedDisconnect) {
+                /* Keep existing connection & PMC crossbar state intact */
+                return;
+            }
+        }
+
+        port->MuxState = USB_PD_MUX_NONE;
         if (port->Connected || !port->PmcConfigured) {
             status = CrosTcss_SendPmcUsbMsg(DevCtx, port, PMC_USB_DISCONNECT);
             port->Connected = FALSE;
@@ -431,7 +479,9 @@ CrosTcss_ProcessPortUpdate(
         /* 2. Send 8-byte Linux intel_pmc_mux.c DP Alt Mode command */
         status = CrosTcss_SendPmcDpAltMode(DevCtx, port, newMuxState);
         if (!NT_SUCCESS(status)) {
-            TCSS_LOG("Port %u PMC DP ALT_MODE failed (0x%08X)\n", PortIndex, status);
+            TCSS_LOG("Port %u PMC DP ALT_MODE failed (0x%08X) — will retry\n", PortIndex, status);
+            port->PmcConfigured = FALSE;
+            port->MuxState = oldMuxState;
             return;
         }
         port->Connected = TRUE;
@@ -441,7 +491,11 @@ CrosTcss_ProcessPortUpdate(
         if (newMuxState & (USB_PD_MUX_HPD_LVL | USB_PD_MUX_HPD_IRQ)) {
             delay.QuadPart = -10000LL; /* 1ms */
             KeDelayExecutionThread(KernelMode, FALSE, &delay);
-            CrosTcss_SendPmcDpHpd(DevCtx, port, newMuxState);
+            status = CrosTcss_SendPmcDpHpd(DevCtx, port, newMuxState);
+            if (!NT_SUCCESS(status)) {
+                TCSS_LOG("Port %u PMC DP_HPD failed (0x%08X) — will retry\n", PortIndex, status);
+                port->PmcConfigured = FALSE;
+            }
         }
         return;
     }
@@ -449,7 +503,9 @@ CrosTcss_ProcessPortUpdate(
     /* USB-only connection: 2-byte CONNECT */
     status = CrosTcss_SendPmcUsbMsg(DevCtx, port, PMC_USB_CONNECT);
     if (!NT_SUCCESS(status)) {
-        TCSS_LOG("Port %u PMC CONNECT failed (0x%08X)\n", PortIndex, status);
+        TCSS_LOG("Port %u PMC CONNECT failed (0x%08X) — will retry\n", PortIndex, status);
+        port->PmcConfigured = FALSE;
+        port->MuxState = oldMuxState;
         return;
     }
 

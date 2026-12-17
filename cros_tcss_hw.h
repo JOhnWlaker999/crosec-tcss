@@ -45,9 +45,10 @@
 #define EC_HOST_REQUEST_VERSION      3
 #define EC_HOST_RESPONSE_VERSION     3
 
-/* Timeout for EC command completion (microseconds) */
-#define EC_CMD_TIMEOUT_US            (5 * 1000 * 1000)  /* 5 seconds */
-#define EC_CMD_POLL_INTERVAL_US      100
+/* Timeout & retry tuning for EC command completion (v3.3.0) */
+#define EC_CMD_TIMEOUT_US            (1500 * 1000)  /* 1.5 seconds (fast-fail, prevents ACPI 13 hangs) */
+#define EC_CMD_POLL_INTERVAL_US      2000           /* 2ms poll avoids hammering LPC / blocking crosec.sys */
+#define EC_CMD_MAX_RETRIES           3              /* Retry on LPC race echo (result == cmd) or busy */
 
 /* =========================================================================
  * ChromeOS EC Host Commands

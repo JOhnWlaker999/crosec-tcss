@@ -111,7 +111,7 @@ DriverEntry(
     WDF_DRIVER_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attributes;
 
-    TCSS_LOG("v3.2-final DriverEntry\n");
+    TCSS_LOG("v3.3.0-final DriverEntry\n");
 
     WDF_DRIVER_CONFIG_INIT(&config, CrosTcss_EvtDeviceAdd);
 
@@ -220,9 +220,9 @@ CrosTcss_EvtDeviceAdd(
     }
 
     /* Create watchdog timer (250ms periodic for responsive hotplug detection) */
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, CrosTcss_EvtWatchdogTimer, 500);
+    WDF_TIMER_CONFIG_INIT_PERIODIC(&timerConfig, CrosTcss_EvtWatchdogTimer, 1000);
     timerConfig.AutomaticSerialization = FALSE;
-    timerConfig.TolerableDelay = 50;  /* 50ms tolerance for power efficiency */
+    timerConfig.TolerableDelay = 100;  /* 50ms tolerance for power efficiency */
 
     WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
     timerAttributes.ParentObject = device;
@@ -456,14 +456,14 @@ CrosTcss_EvtD0Entry(
     }
 
     /* Brief delay to let the EC stabilize after boot / system resume */
-    delay.QuadPart = -500000LL;  /* 50ms */
+    delay.QuadPart = -1500000LL; /* 150ms settle after boot/resume (v3.3.0) */
     KeDelayExecutionThread(KernelMode, FALSE, &delay);
 
     /* Process all ports to reprogram the PMC crossbar */
     CrosTcss_ProcessAllPorts(devCtx);
 
     /* Start the watchdog timer (250ms interval) */
-    WdfTimerStart(devCtx->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(500));
+    WdfTimerStart(devCtx->WatchdogTimer, WDF_REL_TIMEOUT_IN_MS(1000));
 
     KdPrintEx((DPFLTR_DEFAULT_ID, DPFLTR_INFO_LEVEL,
         "CrosTcssMux: D0 entry complete — watchdog started\n"));
