@@ -269,7 +269,7 @@ typedef struct _EC_TYPEC_DISCOVERY_RESPONSE {
 #define PMC_USB_MSG_ORI_AUX_SHIFT    6   /* msg[1] bit 6 */
 
 #define PMC_USB_DP_HPD_IRQ           (1U << 5)  /* msg[1] bit 5 */
-#define PMC_USB_DP_HPD_LVL           (1U << 6)  /* msg[1] bit 6 */
+#define PMC_USB_DP_HPD_LVL           (1U << 4)  /* msg[1] bit 4 (intel_pmc_mux.c) */
 
 #define PMC_USB_MODE_TYPE_SHIFT      4
 #define PMC_USB_ALTMODE_ORI_SHIFT    1
