@@ -235,6 +235,49 @@ CrosTcss_SendPmcUsbMsg(
     return CrosTcss_PmcSendIpcRaw(DevCtx, msg, sizeof(msg), resp);
 }
 
+/* Helper: send 8-byte Linux intel_pmc_mux.c DisplayPort Alt Mode message */
+static NTSTATUS
+CrosTcss_SendPmcDpAltMode(
+    _In_ PDEVICE_CONTEXT DevCtx,
+    _In_ PTCSS_PORT_STATE Port,
+    _In_ UINT8 MuxState
+    )
+{
+    PMC_ALTMODE_REQ req;
+    UINT8 resp[4] = {0};
+    UINT8 ufp = (Port->DataRole == 0) ? 1 : 0;
+    UINT8 ori = Port->Polarity ? 1 : 0;
+    UINT8 dpMode;
+
+    /* Map EC DpPinMode to (TYPEC_DP_STATE_x - TYPEC_STATE_MODAL): C=2, D=3, E=4.
+     * Note: D (2-lane DP + USB3) is the standard mode for USB-C HDMI+USB docks. */
+    switch (Port->DpPinMode) {
+    case 'C': dpMode = PMC_USB_ALTMODE_DP_PIN_C; break;
+    case 'D': dpMode = PMC_USB_ALTMODE_DP_PIN_D; break;
+    case 'E': dpMode = PMC_USB_ALTMODE_DP_PIN_E; break;
+    default:
+        dpMode = (MuxState & USB_PD_MUX_USB_ENABLED)
+            ? PMC_USB_ALTMODE_DP_PIN_D
+            : PMC_USB_ALTMODE_DP_PIN_C;
+        break;
+    }
+
+    RtlZeroMemory(&req, sizeof(req));
+    req.Usage = (UINT8)(PMC_USB_ALT_MODE | ((Port->USB3PortNumber & 0x0F) << PMC_USB_MSG_USB3_PORT_SHIFT));
+    req.ModeType = (UINT8)((Port->USB2PortNumber & 0x0F) | (PMC_MODE_TYPE_DP << PMC_USB_MODE_TYPE_SHIFT));
+    req.ModeId = 0;
+    req.Reserved = 0;
+    req.ModeData = ((UINT32)ori << PMC_USB_ALTMODE_ORI_SHIFT) |
+                   ((UINT32)ufp << PMC_USB_ALTMODE_UFP_SHIFT) |
+                   ((UINT32)dpMode << PMC_USB_ALTMODE_DP_MODE_SHIFT);
+
+    TCSS_LOG("Port %u SendPmcDpAltMode usb2=%u usb3=%u ufp=%u ori=%u dpPin=%u dpMode=%u modeData=0x%08X\n",
+        Port->PortIndex, Port->USB2PortNumber, Port->USB3PortNumber,
+        ufp, ori, Port->DpPinMode, dpMode, req.ModeData);
+
+    return CrosTcss_PmcSendIpcRaw(DevCtx, (const UINT8*)&req, (UINT8)sizeof(req), resp);
+}
+
 /* Helper: send 2-byte DP HPD message */
 static NTSTATUS
 CrosTcss_SendPmcDpHpd(
@@ -371,7 +414,31 @@ CrosTcss_ProcessPortUpdate(
     }
 
     /* CASE 4: Active USB / DP / TBT / USB4 connection */
-    /* Start with Linux-exact 2-byte CONNECT */
+    if (newMuxState & USB_PD_MUX_DP_ENABLED) {
+        /* 1. Safe mode first so PMC transitions crossbar cleanly into DP Alt Mode */
+        CrosTcss_SendPmcUsbMsg(DevCtx, port, PMC_USB_SAFE_MODE);
+        delay.QuadPart = -10000LL; /* 1ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+
+        /* 2. Send 8-byte Linux intel_pmc_mux.c DP Alt Mode command */
+        status = CrosTcss_SendPmcDpAltMode(DevCtx, port, newMuxState);
+        if (!NT_SUCCESS(status)) {
+            TCSS_LOG("Port %u PMC DP ALT_MODE failed (0x%08X)\n", PortIndex, status);
+            return;
+        }
+        port->Connected = TRUE;
+        port->PmcConfigured = TRUE;
+
+        /* 3. Notify HPD if asserted */
+        if (newMuxState & (USB_PD_MUX_HPD_LVL | USB_PD_MUX_HPD_IRQ)) {
+            delay.QuadPart = -10000LL; /* 1ms */
+            KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            CrosTcss_SendPmcDpHpd(DevCtx, port, newMuxState);
+        }
+        return;
+    }
+
+    /* USB-only connection: 2-byte CONNECT */
     status = CrosTcss_SendPmcUsbMsg(DevCtx, port, PMC_USB_CONNECT);
     if (!NT_SUCCESS(status)) {
         TCSS_LOG("Port %u PMC CONNECT failed (0x%08X)\n", PortIndex, status);
@@ -380,14 +447,6 @@ CrosTcss_ProcessPortUpdate(
 
     port->Connected = TRUE;
     port->PmcConfigured = TRUE;
-
-    /* If DP Alt Mode is active, also notify HPD */
-    if ((newMuxState & USB_PD_MUX_DP_ENABLED) &&
-        (newMuxState & (USB_PD_MUX_HPD_LVL | USB_PD_MUX_HPD_IRQ))) {
-        delay.QuadPart = -10000LL; /* 1ms */
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-        CrosTcss_SendPmcDpHpd(DevCtx, port, newMuxState);
-    }
 }
 
 /* =========================================================================

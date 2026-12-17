@@ -111,7 +111,7 @@ DriverEntry(
     WDF_DRIVER_CONFIG config;
     WDF_OBJECT_ATTRIBUTES attributes;
 
-    TCSS_LOG("v2.0-diag DriverEntry\n");
+    TCSS_LOG("v3.0-hdmi DriverEntry\n");
 
     WDF_DRIVER_CONFIG_INIT(&config, CrosTcss_EvtDeviceAdd);
 

@@ -185,8 +185,10 @@ CrosTcss_EcSendCommand(
     }
 
     if (response.ResultCode != EC_RES_SUCCESS) {
-        TCSS_LOG("EC cmd=0x%04X failed result=%d\n",
-            Command, response.ResultCode);
+        if (Command != EC_CMD_GET_NEXT_EVENT) {
+            TCSS_LOG("EC cmd=0x%04X failed result=%d\n",
+                Command, response.ResultCode);
+        }
         return STATUS_UNSUCCESSFUL;
     }
 
